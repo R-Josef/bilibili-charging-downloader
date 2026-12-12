@@ -16,7 +16,9 @@ import os, re, json, subprocess, datetime
 PROJ = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BBDOWN = os.path.join(PROJ, 'BBDown.exe')  # Windows; Linux下用PATH中的BBDown
 HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
-FILE_PATTERN = '<videoTitle>_<videoDate>'
+# ⭐文件名"时间在前, 标题在后" — 资源管理器按名称排序即是发布顺序.
+# BBDown内置变量: <videoDate> = 视频发布时间(yyyy-MM-dd_HH-mm-ss), <videoTitle> = 视频标题
+FILE_PATTERN = '<videoDate>_<videoTitle>'
 
 
 def resolve_url(url):
@@ -122,6 +124,9 @@ def get_video_info(aid, cookie=None):
         'aid': str(aid),
         'bvid': data.get('bvid', ''),
         'title': data.get('title', ''),
+        # ⭐是否充电专属(充电视频). B站 field: is_upower_exclusive
+        'is_charging': bool(data.get('is_upower_exclusive')),
+        'is_charging_preview': bool(data.get('is_upower_preview')),
         'pubdate': data.get('pubdate', 0),
         'date': datetime.datetime.fromtimestamp(data.get('pubdate', 0)).strftime('%Y-%m-%d') if data.get('pubdate') else '',
         'duration': data.get('duration', 0),
@@ -154,6 +159,8 @@ def get_video_info(aid, cookie=None):
                     'title': ep['title'],
                     'date': datetime.datetime.fromtimestamp(pubdate).strftime('%Y-%m-%d') if pubdate else '',
                     'duration': arc.get('duration', 0),
+                    # ⭐合集内单集不带充电标记(arc里没有该字段), None=未知, 前端按需批量补查
+                    'is_charging': None,
                 })
         ustat = ugc.get('stat', {})
         result['is_collection'] = True
@@ -220,6 +227,7 @@ def fetch_collection_by_sid(sid, mid=None, cookie=None):
                 'title': item.get('title', ''),
                 'date': datetime.datetime.fromtimestamp(pubdate).strftime('%Y-%m-%d') if pubdate else '',
                 'duration': item.get('duration', 0),
+                'is_charging': None,   # 该接口无充电标记, 前端按需补查
             })
         if len(items) < 30:
             break
@@ -273,6 +281,7 @@ def fetch_series_by_id(series_id, mid=None, cookie=None):
                 'title': item.get('title', ''),
                 'date': datetime.datetime.fromtimestamp(pubdate).strftime('%Y-%m-%d') if pubdate else '',
                 'duration': item.get('duration', 0),
+                'is_charging': None,   # 该接口无充电标记, 前端按需补查
             })
         if len(items) < 30:
             break
@@ -449,35 +458,129 @@ def find_bbdown():
     return None
 
 
-def download_one(aid, download_dir, cookie=None, on_proc=None):
+def _read_log_tail(path, limit=600):
+    """读BBDown输出末尾几行, 作为失败原因(BBDown控制台编码可能是UTF-8, 也可能是GBK)."""
+    try:
+        with open(path, 'rb') as f:
+            data = f.read()[-16384:]
+    except OSError:
+        return ''
+    if not data:
+        return ''
+    text = None
+    for enc in ('utf-8', 'gbk'):
+        try:
+            text = data.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        text = data.decode('utf-8', 'replace')
+    lines = [ln.strip() for ln in text.replace('\r', '\n').split('\n') if ln.strip()]
+    return ' | '.join(lines[-4:])[-limit:]
+
+
+def _remove_quietly(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def remove_temp_dir(download_dir, aid):
+    """下载成功后删掉 BBDown 给这个 aid 留在下载目录里的临时目录 <download_dir>/<aid>.
+
+    第一次尝试失败(多线程/403)时 BBDown 不会清理它留下的 .vclip 分片, 换参数重试成功后
+    它也只清自己那一轮的文件 —— 失败那一轮的残留会一直留着(实测一下午积了 50 多个目录/90GB).
+    这里在成功后把整个 aid 临时目录删掉; 只删下载目录下名字==aid 的直接子目录, 失败静默.
+    """
+    import shutil
+    if not aid or not download_dir:
+        return False
+    d = os.path.join(download_dir, str(aid))
+    try:
+        if os.path.islink(d) or not os.path.isdir(d):
+            return False
+        if os.path.dirname(os.path.abspath(d)) != os.path.abspath(download_dir):
+            return False
+        shutil.rmtree(d, ignore_errors=True)
+        return not os.path.exists(d)
+    except OSError:
+        return False
+
+
+def _retry_flags(err_text):
+    """第一次失败后按报错内容挑重试参数(原样再跑一遍救不回来的错误, 换参数再试).
+
+    - 403 / Forbidden: BBDown 默认会把音视频流强换成 upos-sz-mirrorcoso1 并改成 http,
+      个别视频(常见于PCDN音频流)换完就被拒 403, 各种 --upos-host 都一样;
+      实测保留原始地址(--allow-pcdn true --force-replace-host false) + https 可下.
+    - "服务器可能并不支持多线程下载": 按BBDown提示关多线程(--multi-thread false).
+    """
+    lo = (err_text or '').lower()
+    flags = []
+    if '403' in lo or 'forbidden' in lo:
+        flags += ['--allow-pcdn', 'true', '--force-replace-host', 'false', '--force-http', 'false']
+    if '多线程' in (err_text or '') or 'multi-thread' in lo:
+        flags += ['--multi-thread', 'false']
+    return flags
+
+
+def download_one(aid, download_dir, cookie=None, on_proc=None, should_abort=None, attempts=2):
     """下载单个视频. 返回 (success, error_msg).
 
     on_proc: Popen创建后回调(任务管理器持有进程句柄, 暂停时kill).
+    should_abort: 返回True时不再重试(用户暂停/任务被删).
+    attempts: 失败重试次数. 第一次用默认参数; 失败后按日志内容换参数重试
+              (见 _retry_flags), 仍失败则带回BBDown日志尾巴.
     """
     bbdown = find_bbdown()
     if not bbdown:
         return False, 'BBDown not found'
     os.makedirs(download_dir, exist_ok=True)
-    cmd = [bbdown, f'av{aid}', '--work-dir', download_dir, '-F', FILE_PATTERN, '-p', 'ALL']
+    base_cmd = [bbdown, f'av{aid}', '--work-dir', download_dir, '-F', FILE_PATTERN, '-p', 'ALL']
     if cookie:
-        cmd += ['-c', cookie]
-    try:
-        proc = subprocess.Popen(cmd, cwd=PROJ, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if on_proc:
-            on_proc(proc)
-        # 超时放宽到1小时: 充电视频可能很长/断链慢速重试
-        rc = proc.wait(timeout=3600)
-        if rc == 0:
-            return True, None
-        return False, f'exit={rc}'
-    except subprocess.TimeoutExpired:
+        base_cmd += ['-c', cookie]
+
+    import tempfile, time as _t
+    last_err = 'unknown'
+    extra = []          # 第2次起追加的降级参数
+    for attempt in range(1, max(1, int(attempts)) + 1):
+        if should_abort and should_abort():
+            return False, 'aborted'
+        cmd = base_cmd + extra
+        log_path = os.path.join(tempfile.gettempdir(), f'bili_dl_{aid}_{os.getpid()}.log')
+        rc = None
         try:
-            proc.kill()
-        except Exception:
-            pass
-        return False, 'timeout'
-    except Exception as e:
-        return False, str(e)
+            # ⭐失败诊断: 不再把BBDown输出丢进DEVNULL — 失败时把日志尾巴带回去,
+            # 否则前端只能显示"exit=1", 用户没法判断是网络、权限还是文件问题.
+            with open(log_path, 'wb') as logf:
+                proc = subprocess.Popen(cmd, cwd=PROJ, stdout=logf, stderr=subprocess.STDOUT)
+                if on_proc:
+                    on_proc(proc)
+                try:
+                    # 超时放宽到1小时: 充电视频可能很长/断链慢速重试
+                    rc = proc.wait(timeout=3600)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    rc = 'timeout'
+            if rc == 0:
+                _remove_quietly(log_path)
+                remove_temp_dir(download_dir, aid)   # 清掉失败那轮留下的 .vclip 残留
+                return True, None
+            tail = _read_log_tail(log_path)
+            last_err = f'{rc}' + (f': {tail}' if tail else '')
+            _remove_quietly(log_path)
+        except Exception as e:
+            last_err = str(e) or e.__class__.__name__
+            _remove_quietly(log_path)
+        extra = _retry_flags(last_err)
+        if attempt < attempts and not (should_abort and should_abort()):
+            _t.sleep(3)      # 给CDN/网络一点恢复时间再试
+    return False, last_err
 
 
 # ====================== v1.0.11: 按UP主下载全部投稿 ======================
@@ -564,6 +667,9 @@ def fetch_space_videos(mid, cookie=None, max_pages=200):
                 'duration': _parse_length(v.get('length', 0)),
                 'pic': (v.get('pic') or '').replace('http://', 'https://'),
                 'play': v.get('play', 0),
+                # ⭐空间投稿列表自带充电标记(is_charging_arc + elec_arc_badge="充电专属"),
+                # 不需要再逐个请求视频详情, 205个投稿筛选充电视频是0额外请求.
+                'is_charging': bool(v.get('is_charging_arc')),
             })
         if total and len(videos) >= total:
             break
@@ -573,3 +679,68 @@ def fetch_space_videos(mid, cookie=None, max_pages=200):
         return None
     owner = fetch_space_owner(mid, cookie) or {'name': '', 'face': '', 'sign': '', 'fans': 0}
     return {'owner': owner, 'total': total or len(videos), 'videos': videos}
+
+# ====================== 充电专属视频识别 ======================
+
+import threading as _threading
+
+_CHARGE_CACHE = {}        # aid -> bool (进程内缓存, 同一aid不重复请求)
+_CHARGE_LOCK = _threading.Lock()
+
+
+def clear_charging_cache():
+    with _CHARGE_LOCK:
+        _CHARGE_CACHE.clear()
+
+
+def _charging_of(aid, cookie=None, retries=2):
+    """单个aid是否充电专属. 返回 True/False; 接口失败返回 None(未知, 不误判)."""
+    import requests, time as _t
+    headers = dict(HEADERS)
+    if cookie:
+        headers['Cookie'] = cookie
+    headers['Referer'] = 'https://www.bilibili.com/'
+    for attempt in range(retries):
+        try:
+            r = requests.get('https://api.bilibili.com/x/web-interface/view',
+                             params={'aid': aid}, headers=headers, timeout=15)
+            d = r.json()
+            if d.get('code') == 0:
+                return bool((d.get('data') or {}).get('is_upower_exclusive'))
+            if d.get('code') in (-412, -799):
+                _t.sleep(1.0 * (attempt + 1))   # 被限流: 退避后重试
+                continue
+            return None
+        except Exception:
+            _t.sleep(0.5)
+    return None
+
+
+def fetch_charging_flags(aids, cookie=None, workers=4):
+    """批量查充电专属 -> {aid: True/False}; 查不到的aid不出现在结果里(=未知).
+
+    只有 /x/web-interface/view 的 is_upower_exclusive 对单集有效:
+    - 空间投稿列表: 自带 is_charging_arc, 不需调本函数
+    - UGC合集/空间合集: 接口无该字段, 走本函数按需补查
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    aids = [str(a) for a in (aids or []) if a]
+    todo = []
+    out = {}
+    with _CHARGE_LOCK:
+        for a in aids:
+            if a in _CHARGE_CACHE:
+                out[a] = _CHARGE_CACHE[a]
+            else:
+                todo.append(a)
+    if todo:
+        def _work(a):
+            return a, _charging_of(a, cookie)
+        with ThreadPoolExecutor(max_workers=max(1, min(8, workers))) as ex:
+            for a, flag in ex.map(_work, todo):
+                if flag is None:
+                    continue
+                out[a] = flag
+                with _CHARGE_LOCK:
+                    _CHARGE_CACHE[a] = flag
+    return out

@@ -2,7 +2,7 @@
 """下载API: 并行任务队列 + 选集路径 + 进度 + 设置."""
 import os, re
 from fastapi import APIRouter
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from .. import task_manager
 
 router = APIRouter(prefix='/api/download', tags=['download'])
@@ -25,6 +25,11 @@ class DownloadRequest(BaseModel):
     mkdir_collection: bool = False  # 按合集名称建子目录
     up_name: str = ''
     collection_title: str = ''
+    # ⭐下载范围/去重选项
+    only_charging: bool = False    # 仅下载充电专属视频
+    skip_existing: bool = True     # 去重: 目录里已有同一视频则跳过
+    # {aid: {'title','date','is_charging'}}: 前端解析结果的元数据(去重比对+免二次查充电)
+    meta: dict[str, dict] = Field(default_factory=dict)
 
 
 @router.post('')
@@ -49,8 +54,12 @@ def start_download(req: DownloadRequest):
             return {'ok': False, 'error': f'创建目录失败: {e}'}
 
     title = req.title or req.collection_title
-    r = task_manager.start_download(req.aids, final_dir, title=title)
-    return {'ok': True, 'final_dir': final_dir, **r}
+    r = task_manager.start_download(
+        req.aids, final_dir, title=title,
+        only_charging=req.only_charging, skip_existing=req.skip_existing, meta=req.meta,
+    )
+    return {'ok': True, 'final_dir': final_dir,
+            'only_charging': req.only_charging, 'skip_existing': req.skip_existing, **r}
 
 
 class TaskAction(BaseModel):
@@ -67,6 +76,12 @@ def pause_download(req: TaskAction):
 def resume_download(req: TaskAction):
     """继续任务: 重新进入并行队列, 有槽位即开跑."""
     return task_manager.resume_download(req.task_id)
+
+
+@router.post('/retry')
+def retry_failed(req: TaskAction):
+    """重试失败项: 把 failed 列表清空并重新排队(已下载/已跳过的不动)."""
+    return task_manager.retry_failed(req.task_id)
 
 
 @router.post('/delete')
